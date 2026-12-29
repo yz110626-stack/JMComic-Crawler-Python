@@ -1,4 +1,4 @@
-# 下载进度展示（插件）
+# 下载进度展示
 
 使用 `download_album` 下载多章节本子时，默认日志会不断换行，很难一眼看出整本和各章节的下载进度。
 
@@ -11,7 +11,7 @@
 
 - 命令行： 安装 `rich` 后，使用 `jmcomic` 命令默认会开启上述进度条。禁用需使用 `--no-progress` 参数。
 
-- 代码：需要通过配置插件 `download_progress` 来开启，见下面的教程章节。
+- 代码：在 option 配置中开启 `download.progress: true`，见下面的教程章节。
 
 
 ## 进度条的效果介绍
@@ -59,15 +59,14 @@
 pip install -U jmcomic rich
 ```
 
-### 2. 使用插件
+### 2. 开启进度条
 
 ```python
 from jmcomic import create_option_by_str, download_album
 
 option = create_option_by_str('''
-plugins:
-  after_init:
-    - plugin: download_progress
+download:
+  progress: true
 ''')
 
 download_album('123456', option)
@@ -81,12 +80,24 @@ import asyncio
 from jmcomic import create_option_by_str, download_album_async
 
 option = create_option_by_str('''
-plugins:
-  after_init:
-    - plugin: download_progress
+download:
+  progress: true
 ''')
 
 asyncio.run(download_album_async('123456', option))
 ```
 
-图片和 `jmcomic-download.log` 默认保存在运行命令的当前目录中。重复运行时，新日志会追加到已有日志文件末尾。
+图片和 `jmcomic-download.log` 默认保存在运行命令的当前目录中。重复运行时，新日志会追加到已有日志文件末尾。若当前目录不可写（例如通过 Win+R 启动时工作目录为 `C:\Windows\System32`），插件会跳过日志文件写入，日志只在终端显示，并在提示信息中说明原因；使用 `jmcomic` 命令且未配置 `dir_rule.base_dir` 时，图片会改存到系统“下载”文件夹，不影响正常下载。
+
+### 3. 可选配置项
+
+可以把 `download.progress` 写成字典来自定义日志行为：
+
+```yaml
+download:
+  progress:
+    log_file: jmcomic-download.log # 日志文件名或路径，默认 jmcomic-download.log
+    log_dir: ./logs # 选填，日志保存目录；配置后相对路径的 log_file 会写到该目录下
+    enable_log_file: true # 选填，是否创建日志文件，设为 false 可关闭文件日志
+    terminal_log_lines: 6 # 终端日志区保留的最近行数，默认 6
+```

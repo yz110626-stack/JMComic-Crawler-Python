@@ -1,6 +1,7 @@
+import inspect
 from functools import wraps
-from typing import Dict, NamedTuple, Union
 from time import perf_counter
+from typing import NamedTuple
 
 from .jm_option import *
 from .jm_runtime import (
@@ -97,6 +98,7 @@ def catch_exception(func):
                 detail: JmImageDetail
                 jm_log('image.failed', f'图片下载失败: [{detail.download_url}], 异常: [{e}]', e)
                 self.download_failed_image.append((detail, e))
+                self.on_image_failed(detail, e)
 
             elif detail.is_photo():
                 detail: JmPhotoDetail
@@ -149,6 +151,15 @@ class DownloadCallback:
         jm_log('image.after',
                f'图片下载完成: {image.tag}, [{image.img_url}] → [{img_save_path}]')
 
+    def on_image_failed(self, image: JmImageDetail, error: BaseException):
+        """
+        单张图片下载失败时的回调钩子（默认空实现）。
+
+        调用时机：在失败日志输出、且 (image, error) 已写入 self.download_failed_image 之后触发。
+        子类可覆写此方法做实时进度统计、失败告警或按阈值取消下载。
+        """
+        pass
+
 
 class BaseDownloader(DownloadCallback):
     """
@@ -158,13 +169,17 @@ class BaseDownloader(DownloadCallback):
     def __init__(self, option: JmOption):
         self.option = option
         self.client = None
-        # 下载成功的记录dict
+        # 下载成功记录：album -> photo -> [(recorded_path, image)]
+        # recorded_path 已弃用，仅保留下载完成时的路径快照以兼容元组结构。
+        # 内部读取统一使用 image.save_path，不再回退到 recorded_path。
         self.download_success_dict: Dict[JmAlbumDetail, Dict[JmPhotoDetail, List[Tuple[str, JmImageDetail]]]] = {}
         # 下载失败的记录list
         self.download_failed_image: List[Tuple[JmImageDetail, BaseException]] = []
         self.download_failed_photo: List[Tuple[JmPhotoDetail, BaseException]] = []
         # 每次顶层下载对应的聚合清单
         self.manifest_dict: Dict[DetailEntity, DownloadManifest] = {}
+        # 本次下载生成的元数据文件路径追踪：photo -> [filepath, ...]
+        self.metadata_filepath_dict: dict[JmPhotoDetail, list[str]] = {}
         # 当前顶层下载注册的 Feature 列表
         self._feature_list: List = []
 
@@ -173,7 +188,7 @@ class BaseDownloader(DownloadCallback):
         该方法可用于过滤本子/章节，默认不会做过滤。
         例如:
         只想下载 本子的最新一章，返回 [album[-1]]
-        只想下载 章节的前10张图片，返回 [photo[:10]]
+        只想下载 章节的前10张图片，返回 photo[:10]
 
         :param detail: 可能是本子或者章节，需要自行使用 isinstance / detail.is_xxx 判断
         :returns: 只想要下载的 本子的章节 或 章节的图片
@@ -307,6 +322,41 @@ class BaseDownloader(DownloadCallback):
 
         return None
 
+    def record_metadata_filepath(self, photo: JmPhotoDetail, filepath: str) -> None:
+        """记录本次下载为指定章节写出的元数据文件路径，供后续打包与清理插件联动。"""
+        norm_path = os.path.abspath(filepath)
+        paths = self.metadata_filepath_dict.setdefault(photo, [])
+        if norm_path not in paths:
+            paths.append(norm_path)
+
+    def get_metadata_filepaths(
+        self,
+        album: JmAlbumDetail | None = None,
+        photo: JmPhotoDetail | None = None,
+    ) -> list[str]:
+        """收集本次下载已生成的元数据文件路径（按去重顺序返回）。"""
+        collected: list[str] = []
+        seen = set()
+
+        def _add(paths):
+            for p in paths:
+                norm = os.path.normcase(os.path.abspath(p))
+                if norm not in seen:
+                    seen.add(norm)
+                    collected.append(p)
+
+        if photo is not None:
+            _add(self.metadata_filepath_dict.get(photo, ()))
+        elif album is not None:
+            photo_dict = self.download_success_dict.get(album, {})
+            for p in sorted(photo_dict.keys(), key=lambda item: item.index):
+                _add(self.metadata_filepath_dict.get(p, ()))
+            for p, paths in self.metadata_filepath_dict.items():
+                if p.from_album == album:
+                    _add(paths)
+
+        return collected
+
     def record_export_filepath(self, detail: DetailEntity, filepath: str) -> None:
         manifest_detail = self.resolve_manifest_detail(detail)
         if manifest_detail is None:
@@ -390,8 +440,14 @@ class BaseDownloader(DownloadCallback):
         if len(self._feature_list) == 0:
             return
 
+        from .jm_feature import PluginFeature
         download_type = self._require_feature_context()
-        for feature in self._feature_list:
+        # 确保 metadata 类 Feature 先于打包/转换类 Feature 执行，不依赖用户传参顺序
+        ordered_features = sorted(
+            self._feature_list,
+            key=lambda f: 0 if isinstance(f, PluginFeature) and f.plugin_key == 'metadata' else 1,
+        )
+        for feature in ordered_features:
             self.raise_if_cancelled()
             if feature.should_invoke(when):
                 try:
@@ -444,16 +500,17 @@ class DownloadResult(NamedTuple):
     @property
     def album(self):
         """下载的本子实体。"""
-        from .jm_entity import JmAlbumDetail
-        if isinstance(self.detail, JmAlbumDetail):
+        if self.detail.is_album():
             return self.detail
-        return getattr(self.detail, 'from_album', None)
+        if self.detail.is_photo():
+            # noinspection PyUnresolvedReferences
+            return self.detail.from_album
+        return None
 
     @property
     def photo(self):
         """下载的章节实体（若为章节下载）。"""
-        from .jm_entity import JmPhotoDetail
-        if isinstance(self.detail, JmPhotoDetail):
+        if self.detail.is_photo():
             return self.detail
         return None
 
@@ -587,7 +644,7 @@ class JmDownloader(BaseDownloader):
     def download_by_image_detail(self, image: JmImageDetail):
         img_save_path = self.option.decide_image_filepath(image)
         image.save_path = img_save_path
-        image.exists = file_exists(img_save_path)
+        image.exists = os.path.exists(img_save_path)
         image.cache = self.option.decide_download_cache(image)
 
         self.before_image(image, img_save_path)
@@ -688,7 +745,6 @@ class JustDownloadSpecificCountImage(JmDownloader):
     count_lock = Lock()
     count = 0
 
-    @catch_exception
     def download_by_image_detail(self, image: JmImageDetail):
         # ensure make dir
         self.option.decide_image_filepath(image)

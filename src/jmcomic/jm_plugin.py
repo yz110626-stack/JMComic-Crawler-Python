@@ -2,12 +2,14 @@
 该文件存放的是option插件
 """
 
+import atexit
+import threading
 from collections import deque
-from threading import RLock
+from threading import RLock, Thread, current_thread
 
-from .jm_option import *
 from .jm_async_downloader import JmAsyncDownloader
 from .jm_downloader import JmDownloader
+from .jm_option import *
 from .jm_runtime import JmTempRuntime
 from .jm_task_context import bind_jm_task_context, JTC
 
@@ -146,6 +148,87 @@ class JmOptionPlugin:
         self.option = option
         self.log_enable = True
         self.delete_original_file = False
+        self.downloader = None
+
+    @staticmethod
+    def default_export_filename_rule(is_album: bool) -> str:
+        return '[JM{Aid}]{Atitle}' if is_album else '[JM{Pid}]{Ptitle}'
+
+    def collect_export_images(self,
+                              album: Optional[JmAlbumDetail],
+                              photo: Optional[JmPhotoDetail],
+                              ) -> Tuple[List[str], List[str], List[str]]:
+        """
+        统一收集纯图片合成插件（img2pdf / long_img）的输入图片路径与关联章节目录：
+        1. 若存在 downloader 且 download_success_dict 记录了本次已完成（含命中缓存）的图片，
+           优先按章节序号与图片页码有序提取，不扫描章节外的无关文件；
+        2. 若脱离下载器手动调用插件（无记录），回退按章节目录扫描普通文件。
+        """
+        if self.downloader is not None:
+            if album is not None:
+                photo_dict = self.downloader.download_success_dict.get(album, {})
+                photo_groups = sorted(photo_dict.items(), key=lambda item: item[0].index)
+            else:
+                img_tuples = self.downloader.download_success_dict.get(photo.from_album, {}).get(photo, [])
+                photo_groups = [(photo, img_tuples)] if img_tuples else []
+
+            recorded_paths = []
+            candidate_dirs = []
+            seen_paths = set()
+            for p, img_list in photo_groups:
+                candidate_dirs.append(self.option.decide_image_save_dir(p, ensure_exists=False))
+                sorted_imgs = sorted(
+                    img_list,
+                    key=lambda item: (item[1].index, item[1].save_path),
+                )
+                for _, image in sorted_imgs:
+                    path = image.save_path
+                    if os.path.isfile(path) and path not in seen_paths:
+                        seen_paths.add(path)
+                        recorded_paths.append(path)
+                        parent = os.path.dirname(path)
+                        if parent:
+                            candidate_dirs.append(parent)
+
+            unique_dirs = [d for d in dict.fromkeys(candidate_dirs) if os.path.isdir(d)]
+            return recorded_paths, unique_dirs, unique_dirs
+
+        if album is None:
+            raw_dirs = [self.option.decide_image_save_dir(photo, ensure_exists=False)]
+        else:
+            raw_dirs = [self.option.decide_image_save_dir(p, ensure_exists=False) for p in album]
+
+        from .jm_metadata import KNOWN_METADATA_FILENAMES
+
+        img_dir_ls = [d for d in dict.fromkeys(raw_dirs) if os.path.isdir(d)]
+        img_path_ls = []
+        seen_paths = set()
+        for img_dir in img_dir_ls:
+            for p in files_of_dir(img_dir):
+                basename = os.path.basename(p)
+                if (
+                    os.path.isfile(p)
+                    and not basename.startswith('.')
+                    and basename not in KNOWN_METADATA_FILENAMES
+                    and p not in seen_paths
+                ):
+                    seen_paths.add(p)
+                    img_path_ls.append(p)
+
+        return img_path_ls, img_dir_ls, raw_dirs
+
+    def get_recorded_metadata_paths(
+        self,
+        album: JmAlbumDetail | None = None,
+        photo: JmPhotoDetail | None = None,
+    ) -> list[str]:
+        """获取本次下载已生成的关联元数据文件路径列表。"""
+        if self.downloader is None:
+            return []
+        return [
+            p for p in self.downloader.get_metadata_filepaths(album=album, photo=photo)
+            if os.path.isfile(p)
+        ]
 
     def invoke(self, **kwargs) -> None:
         """
@@ -158,6 +241,10 @@ class JmOptionPlugin:
     def jm_task_context(self) -> dict:
         """Return the current invocation's isolated task-context snapshot."""
         return JTC.get_context()
+
+    async def async_invoke(self, **kwargs) -> None:
+        import asyncio
+        await asyncio.to_thread(self.invoke, **kwargs)
 
     @classmethod
     def build(cls, option: JmOption) -> 'JmOptionPlugin':
@@ -188,12 +275,15 @@ class JmOptionPlugin:
 
         raise PluginValidationException(self, msg)
 
-    def warning_lib_not_install(self, lib: str, throw=False):
+    def warning_lib_not_install(self, lib: str):
+        """
+        依赖库未安装时发出警告并抛出 PluginValidationException，由 option 按 plugins.valid 策略处理
+        """
         msg = (f'插件`{self.plugin_key}`依赖库: {lib}，请先安装{lib}再使用。'
                f'安装命令: [pip install {lib}]')
         import warnings
         warnings.warn(msg)
-        self.require_param(throw, msg)
+        raise PluginValidationException(self, msg)
 
     def execute_deletion(self, paths: List[str]):
         """
@@ -204,7 +294,7 @@ class JmOptionPlugin:
             return
 
         for p in paths:
-            if file_not_exists(p):
+            if not os.path.exists(p):
                 continue
 
             if os.path.isdir(p):
@@ -265,32 +355,129 @@ class JmOptionPlugin:
             base_dir = os.path.dirname(filepath)
         else:
             base_dir = base_dir or os.getcwd()
-            filepath = os.path.join(base_dir, DirRule.apply_rule_to_filename(album, photo, filename_rule) + fix_suffix(suffix))
+            filepath = os.path.join(base_dir,
+                                    DirRule.apply_rule_to_filename(album, photo, filename_rule) + fix_suffix(suffix))
 
         mkdir_if_not_exists(base_dir)
         return fix_filepath(filepath)
 
+    @classmethod
+    def check_encrypt_param(cls, encrypt):
+        """
+        校验 encrypt 配置的类型与必填密码，返回配置（未配置时返回 None）。
+        固定密码必须显式提供 password，随机密码使用 type: random。
+
+        配置用法（YAML）：
+        | 配置 | 行为 |
+        | 未配置 encrypt / encrypt: null | 不加密 |
+        | encrypt: {} | 报错，缺少密码 |
+        | encrypt: {password: null} | 报错，null 视为未填写 |
+        | encrypt: {password: ""} | 允许传给底层，由加密框架决定是否支持 |
+        | encrypt: {password: abc} | 使用指定密码 |
+        | encrypt: {type: random} | 生成随机密码 |
+        | encrypt: {type: random, password: abc} | 随机密码优先，忽略 password |
+
+        只有 type: random 可以免填 password；其他 type 仍需提供非 null 的 password。
+
+        encrypt 必须是映射（如 {type: random} 或 {password: xxx}），
+        写成真值标量（encrypt: enabled）时后续的 encrypt.get(...) 会抛
+        AttributeError，绕过了配置校验机制、报错也难以理解，这里统一拦掉。
+        """
+        if encrypt is None:
+            return None
+        if not isinstance(encrypt, dict):
+            plugin_name = getattr(cls, 'plugin_key', cls.__name__)
+            ExceptionTool.raises(
+                f'{plugin_name}插件的encrypt参数类型有误，预期为映射（如 {{type: random}} 或 {{password: xxx}}），'
+                f'实际类型为{type(encrypt)}'
+            )
+        # 必须显式配置 password；允许为空字符串，是否可用由底层加密库决定
+        if encrypt.get('type') != 'random' and encrypt.get('password') is None:
+            ExceptionTool.raises(f'{cls.plugin_key}插件的encrypt参数缺少password，请配置password或使用 type: random')
+        return encrypt
+
+    @classmethod
+    def encrypt_dependencies(cls, encrypt: dict) -> tuple:
+        """
+        返回当前加密实现所需的依赖库，由子类按配置重写。
+        初始化阶段的依赖预检与 decide_password 共用此声明。
+        """
+        raise NotImplementedError
+
+    @classmethod
+    def generate_random_str(cls, random_length) -> str:
+        """
+        自动生成随机字符密码，长度由randomlength指定
+        """
+        import random
+
+        random_str = ''
+        base_str = r'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
+        base_length = len(base_str) - 1
+        for _ in range(random_length):
+            random_str += base_str[random.randint(0, base_length)]
+        return random_str
+
+    def decide_password(self,
+                        encrypt_dict: Optional[dict],
+                        filepath: str,
+                        ) -> Tuple[Optional[str], bool]:
+        """
+        统一校验加密配置、检查加密依赖并决定密码。
+        未配置加密时返回 (None, False)，否则返回 (密码, 是否为随机密码)。
+        每个输出文件调用一次，下层写入方法直接使用返回的密码。
+        """
+        if encrypt_dict is None:
+            return None, False
+
+        # 直接调用插件时也校验配置，不依赖 option 初始化阶段的预检
+        self.check_encrypt_param(encrypt_dict)
+
+        # 写出文件之前确认加密依赖可用
+        for dependency in self.encrypt_dependencies(encrypt_dict):
+            import_name, pip_name = self.parse_dependency_spec(dependency)
+            try:
+                __import__(import_name)
+            except ImportError:
+                # 抛出 PluginValidationException，由 option 按插件异常策略处理
+                self.warning_lib_not_install(pip_name)
+
+        encrypt_type = encrypt_dict.get('type', '')
+        is_random = False
+
+        if encrypt_type == 'random':
+            is_random = True
+            password = self.generate_random_str(48)
+            self.log(f'生成随机密码: [{password}] → [{filepath}]', 'encrypt')
+        else:
+            password = str(encrypt_dict['password'])
+            self.log(f'使用指定密码: [{password}] → [{filepath}]', 'encrypt')
+
+        return password, is_random
+
 
 class JmLoginPlugin(JmOptionPlugin):
     """
-    功能：登录禁漫，并保存登录后的cookies，让所有client都带上此cookies
+    功能：立即登录禁漫，并把登录态（cookies、user_id）写回 option.auth，让后续创建的 client 都带上登录态。
+
+    - 传入 username/password 时，会先写入 option.auth（保证 auth 中账号与密码成对）；不传则使用 option.auth 中已有的账号。
+    - 每次调用都会强制登录，不复用 option.auth 中可能已过期的 cookies。
     """
     plugin_key = 'login'
 
     def invoke(self,
-               username: str,
-               password: str,
+               username: Optional[str] = None,
+               password: Optional[str] = None,
                impl=None,
                ) -> None:
-        self.require_param(username, '用户名不能为空')
-        self.require_param(password, '密码不能为空')
+        if username is not None:
+            self.option.auth.username = username
+        if password is not None:
+            self.option.auth.password = password
+        self.require_param(self.option.auth.get('username'), '用户名不能为空')
+        self.require_param(self.option.auth.get('password'), '密码不能为空')
 
-        client = self.option.build_jm_client(impl=impl)
-        client.login(username, password)
-
-        cookies = dict(client['cookies'])
-        self.option.update_cookies(cookies)
-
+        self.option.login_with_option_auth(impl=impl, force=True)
         self.log('登录成功')
 
 
@@ -452,29 +639,15 @@ class ZipPlugin(JmOptionPlugin):
     @classmethod
     def required_dependencies_for(cls, kwargs: dict) -> tuple:
         encrypt = cls.check_encrypt_param(kwargs.get('encrypt'))
-        if not encrypt:
+        if encrypt is None:
             return ()
+        return cls.encrypt_dependencies(encrypt)
+
+    @classmethod
+    def encrypt_dependencies(cls, encrypt: dict) -> tuple:
         if encrypt.get('impl', '') == '7z':
             return ('py7zr',)
         return ('pyzipper',)
-
-    @staticmethod
-    def check_encrypt_param(encrypt):
-        """
-        校验 encrypt 配置的类型，返回规范化后的值（未配置时返回 None）。
-
-        encrypt 必须是映射（如 {type: sha256, password: xxx}），
-        写成真值标量（encrypt: enabled）时后续的 encrypt.get(...) 会抛
-        AttributeError，绕过了配置校验机制、报错也难以理解，这里统一拦掉。
-        """
-        if encrypt is None:
-            return None
-        if not isinstance(encrypt, dict):
-            ExceptionTool.raises(
-                f'zip插件的encrypt参数类型有误，预期为映射（如 {{type: sha256, password: xxx}}），'
-                f'实际类型为{type(encrypt)}'
-            )
-        return encrypt
 
     # noinspection PyAttributeOutsideInit
     def invoke(self,
@@ -483,7 +656,7 @@ class ZipPlugin(JmOptionPlugin):
                photo: JmPhotoDetail = None,
                delete_original_file=False,
                level=None,
-               filename_rule='Ptitle',
+               filename_rule=None,
                suffix='zip',
                zip_dir='./',
                dir_rule=None,
@@ -496,157 +669,179 @@ class ZipPlugin(JmOptionPlugin):
         # level 自动推导：有 album 则合并打包，只有 photo 则单章打包
         if level is None:
             level = 'album' if album is not None else 'photo'
+        if filename_rule is None:
+            filename_rule = self.default_export_filename_rule(level == 'album')
         self.level = level
         self.delete_original_file = delete_original_file
-        # 未开启 strict_dependencies 时也拦掉非法的 encrypt 类型
-        encrypt = self.check_encrypt_param(encrypt)
 
         # 确保压缩文件所在文件夹存在
         zip_dir = JmcomicText.parse_to_abspath(zip_dir)
         mkdir_if_not_exists(zip_dir)
 
-        path_to_delete = []
+        path_to_delete: list[str] = []
+        meta_to_delete: list[str] = []
         photo_dict = self.get_downloaded_photo(downloader, album, photo)
 
         if level == 'album':
             zip_path = self.decide_filepath(album, None, filename_rule, suffix, zip_dir, dir_rule)
-            self.zip_album(album, photo_dict, zip_path, path_to_delete, encrypt)
+            password, is_random = self.decide_password(encrypt, zip_path)
+            with self.open_zip_file(zip_path, encrypt, password, is_random) as f:
+                self.zip_album(album, photo_dict, path_to_delete, f, meta_to_delete=meta_to_delete)
+
+            # 归档关闭成功后打印结果
+            self.log(f'{album.alias_cn()}压缩成功！'
+                     f'[{album}] → [{zip_path}]', 'finish')
             downloader.record_export_filepath(album, zip_path)
 
         elif level == 'photo':
-            for photo, image_list in photo_dict.items():
-                zip_path = self.decide_filepath(photo.from_album, photo, filename_rule, suffix, zip_dir, dir_rule)
-                self.zip_photo(photo, image_list, zip_path, path_to_delete, encrypt)
-                downloader.record_export_filepath(photo, zip_path)
+            for current_photo, image_list in photo_dict.items():
+                zip_path = self.decide_filepath(
+                    current_photo.from_album, current_photo, filename_rule, suffix, zip_dir, dir_rule
+                )
+                password, is_random = self.decide_password(encrypt, zip_path)
+                with self.open_zip_file(zip_path, encrypt, password, is_random) as f:
+                    self.zip_photo(
+                        image_list,
+                        path_to_delete,
+                        f,
+                        current_photo=current_photo,
+                        meta_to_delete=meta_to_delete,
+                    )
+
+                # 归档关闭成功后打印结果
+                self.log(f'{current_photo.alias_cn()}压缩成功！'
+                         f'[{current_photo}] → [{zip_path}]', 'finish')
+                downloader.record_export_filepath(current_photo, zip_path)
 
         else:
             ExceptionTool.raises(f'Not Implemented Zip Level: {level}')
 
-        self.after_zip(path_to_delete)
+        if meta_to_delete:
+            self.after_zip(path_to_delete, photo_dict, meta_to_delete=meta_to_delete)
+        else:
+            self.after_zip(path_to_delete, photo_dict)
 
     # noinspection PyMethodMayBeStatic
     def get_downloaded_photo(self, downloader, album, photo):
-        return (
-            downloader.download_success_dict[album]
-            if album is not None  # after_album
-            else downloader.download_success_dict[photo.from_album]  # after_photo
-        )
+        if album is not None:  # after_album
+            return downloader.download_success_dict[album]
 
-    def zip_photo(self, photo, image_list: list, zip_path: str, path_to_delete, encrypt_dict):
+        # after_photo 只处理当前章节，其他章节可能仍在下载
+        return {photo: downloader.download_success_dict[photo.from_album][photo]}
+
+    def zip_photo(
+        self,
+        image_list: list,
+        path_to_delete: list[str],
+        f,
+        current_photo: JmPhotoDetail | None = None,
+        meta_to_delete: list[str] | None = None,
+    ):
         """
-        压缩photo文件夹
+        压缩photo已下载的图片（及关联元数据文件），使用 after_image 处理后的当前路径。
         """
-        photo_dir = self.option.decide_image_save_dir(photo) \
-            if len(image_list) == 0 \
-            else os.path.dirname(image_list[0][0])
+        for _, image in sorted(image_list, key=lambda item: item[1].index):
+            path = image.save_path
+            if not os.path.exists(path):
+                self.log(f'压缩跳过不存在的文件: {path}')
+                continue
+            f.write(path, os.path.basename(path))
+            path_to_delete.append(self.unified_path(os.path.dirname(path)))
 
-        with self.open_zip_file(zip_path, encrypt_dict) as f:
-            for file in files_of_dir(photo_dir):
-                abspath = os.path.join(photo_dir, file)
-                relpath = os.path.relpath(abspath, photo_dir)
-                f.write(abspath, relpath)
-
-        # 打印结果
-        self.log(f'{photo.alias_cn()}压缩成功！'
-                 f'[{photo}] → [{zip_path}]', 'finish')
-        path_to_delete.append(self.unified_path(photo_dir))
+        if current_photo is not None:
+            for meta_path in self.get_recorded_metadata_paths(photo=current_photo):
+                f.write(meta_path, os.path.basename(meta_path))
+                path_to_delete.append(self.unified_path(os.path.dirname(meta_path)))
+                if meta_to_delete is not None:
+                    meta_to_delete.append(meta_path)
 
     @staticmethod
     def unified_path(f):
         return fix_filepath(f, os.path.isdir(f))
 
-    def zip_album(self, album, photo_dict: dict, zip_path, path_to_delete, encrypt_dict):
+    def zip_album(
+        self,
+        album,
+        photo_dict: dict,
+        path_to_delete: list[str],
+        f,
+        meta_to_delete: list[str] | None = None,
+    ):
         """
-        压缩album文件夹
+        压缩album已下载的图片（及关联元数据文件），保留包内的章节目录层级。
         """
-
         album_dir = self.option.dir_rule.decide_album_root_dir(album)
-        with self.open_zip_file(zip_path, encrypt_dict) as f:
-            for photo in photo_dict.keys():
-                # 定位到章节所在文件夹
-                photo_dir = self.unified_path(self.option.decide_image_save_dir(photo))
-                # 章节文件夹标记为删除
-                path_to_delete.append(photo_dir)
-                for file in files_of_dir(photo_dir):
-                    abspath = os.path.join(photo_dir, file)
-                    relpath = os.path.relpath(abspath, album_dir)
-                    f.write(abspath, relpath)
-        # 打印结果
-        self.log(f'{album.alias_cn()}压缩成功！'
-                 f'[{album}] → [{zip_path}]', 'finish')
+        for photo, image_list in sorted(photo_dict.items(), key=lambda item: item[0].index):
+            # 定位包内章节目录，不创建可能已被图片插件移走的原目录
+            photo_dir = self.unified_path(self.option.decide_image_save_dir(photo, ensure_exists=False))
+            relative_dir = os.path.relpath(photo_dir, album_dir)
+            for _, image in sorted(image_list, key=lambda item: item[1].index):
+                path = image.save_path
+                if not os.path.exists(path):
+                    self.log(f'压缩跳过不存在的文件: {path}')
+                    continue
+                relpath = os.path.join(relative_dir, os.path.basename(path))
+                f.write(path, relpath)
+                # 当前图片所在的目录标记为删除，仅清理空目录
+                path_to_delete.append(self.unified_path(os.path.dirname(path)))
 
-    def after_zip(self, path_to_delete: List[str]):
-        # 删除所有原文件
-        dirs = sorted(path_to_delete, reverse=True)
+        for meta_path in self.get_recorded_metadata_paths(album=album):
+            relpath = os.path.relpath(meta_path, album_dir)
+            if relpath.startswith('..'):
+                relpath = os.path.basename(meta_path)
+            f.write(meta_path, relpath)
+            path_to_delete.append(self.unified_path(os.path.dirname(meta_path)))
+            if meta_to_delete is not None:
+                meta_to_delete.append(meta_path)
+
+    def after_zip(
+        self,
+        path_to_delete: list[str],
+        photo_dict: dict,
+        meta_to_delete: list[str] | None = None,
+    ):
+        # 归档写入和关闭成功后，删除已压缩的原文件与元数据文件，再清理空目录
+        dirs = sorted(set(path_to_delete), reverse=True)
         image_paths = [
-            path
-            for photo_dict in self.downloader.download_success_dict.values()
+            image.save_path
             for image_list in photo_dict.values()
-            for path, image in image_list
+            for _, image in image_list
         ]
-        self.execute_deletion(image_paths)
+        meta_paths = meta_to_delete or ()
+        files_to_delete = image_paths + list(dict.fromkeys(meta_paths))
+        self.execute_deletion(files_to_delete)
         self.execute_deletion(dirs)
 
-    # noinspection PyMethodMayBeStatic
-    @classmethod
-    def generate_random_str(cls, random_length) -> str:
+    def open_zip_file(self,
+                      zip_path: str,
+                      encrypt_dict: Optional[dict],
+                      password,
+                      is_random,
+                      ):
         """
-        自动生成随机字符密码，长度由randomlength指定
+        按配置创建归档对象；加密依赖和密码已由 decide_password 处理。
         """
-        import random
-
-        random_str = ''
-        base_str = r'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
-        base_length = len(base_str) - 1
-        for _ in range(random_length):
-            random_str += base_str[random.randint(0, base_length)]
-        return random_str
-
-    def open_zip_file(self, zip_path: str, encrypt_dict: Optional[dict]):
-        if encrypt_dict is None:
+        if password is None:
             import zipfile
             return zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED)
 
-        password, is_random = self.decide_password(encrypt_dict, zip_path)
         if encrypt_dict.get('impl', '') == '7z':
-            try:
-                # noinspection PyUnresolvedReferences
-                import py7zr
-            except ImportError:
-                self.warning_lib_not_install('py7zr', True)
-
-            # noinspection PyUnboundLocalVariable
+            # noinspection PyUnresolvedReferences
+            import py7zr
             filters = [{'id': py7zr.FILTER_COPY}]
             return py7zr.SevenZipFile(zip_path, mode='w', password=password, filters=filters, header_encryption=True)
-        else:
-            try:
-                # noinspection PyUnresolvedReferences
-                import pyzipper
-            except ImportError:
-                self.warning_lib_not_install('pyzipper', True)
 
-            # noinspection PyUnboundLocalVariable
-            aes_zip_file = pyzipper.AESZipFile(zip_path, "w", pyzipper.ZIP_DEFLATED)
-            aes_zip_file.setencryption(pyzipper.WZ_AES, nbits=128)
-            password_bytes = str.encode(password)
-            aes_zip_file.setpassword(password_bytes)
-            if is_random:
-                aes_zip_file.comment = password_bytes
-            return aes_zip_file
+        # noinspection PyUnresolvedReferences
+        import pyzipper
 
-    def decide_password(self, encrypt_dict: dict, zip_path: str):
-        encrypt_type = encrypt_dict.get('type', '')
-        is_random = False
-
-        if encrypt_type == 'random':
-            is_random = True
-            password = self.generate_random_str(48)
-            self.log(f'生成随机密码: [{password}] → [{zip_path}]', 'encrypt')
-        else:
-            password = str(encrypt_dict['password'])
-            self.log(f'使用指定密码: [{password}] → [{zip_path}]', 'encrypt')
-
-        return password, is_random
+        aes_zip_file = pyzipper.AESZipFile(zip_path, "w", pyzipper.ZIP_DEFLATED)
+        aes_zip_file.setencryption(pyzipper.WZ_AES, nbits=128)
+        password_bytes = str.encode(password)
+        aes_zip_file.setpassword(password_bytes)
+        # 随机密码同时写入 ZIP 注释，保留现有的密码找回方式
+        if is_random:
+            aes_zip_file.comment = password_bytes
+        return aes_zip_file
 
 
 class ClientProxyPlugin(JmOptionPlugin):
@@ -682,21 +877,7 @@ class ImageSuffixFilterPlugin(JmOptionPlugin):
                ) -> None:
         if allowed_orig_suffix is None:
             return
-
-        allowed_suffix_set = set(fix_suffix(suffix) for suffix in allowed_orig_suffix)
-
-        option_decide_cache = self.option.decide_download_cache
-
-        def apply_filter_then_decide_cache(image: JmImageDetail):
-            if image.img_file_suffix not in allowed_suffix_set:
-                self.log(f'跳过下载图片: {image.tag}，'
-                         f'因为其后缀\'{image.img_file_suffix}\'不在允许的后缀集合{allowed_suffix_set}内')
-                image.skip = True
-
-            # let option decide
-            return option_decide_cache(image)
-
-        self.option.decide_download_cache = apply_filter_then_decide_cache
+        self.option.download.image['allowed_suffix'] = list(allowed_orig_suffix)
 
 
 class SendQQEmailPlugin(JmOptionPlugin):
@@ -713,10 +894,19 @@ class SendQQEmailPlugin(JmOptionPlugin):
                ) -> None:
         self.require_param(msg_from and msg_to and password, '发件人、收件人、授权码都不能为空')
 
-        from common import EmailConfig
-        econfig = EmailConfig(msg_from, msg_to, password)
-        epostman = econfig.create_email_postman()
-        epostman.send(content, title)
+        import smtplib
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+
+        msg = MIMEMultipart()
+        msg.attach(MIMEText(content))
+        msg['Subject'] = title or content[:10]
+        msg['From'] = msg_from
+        msg['To'] = msg_to
+
+        with smtplib.SMTP_SSL("smtp.qq.com", 465) as s:
+            s.login(msg_from, password)
+            s.sendmail(msg_from, msg_to, msg.as_string())
 
         self.log('Email sent successfully')
 
@@ -756,6 +946,10 @@ class ProgressDownloader(JmDownloader):
     displayed_progresses = []
     progress_live = None
     progress_ui_lock = RLock()
+
+    def __init__(self, option):
+        super().__init__(option)
+        self.progress = None
 
     @staticmethod
     def display_id(entity_id):
@@ -949,7 +1143,7 @@ class ProgressDownloader(JmDownloader):
 
     def before_photo(self, photo):
         super().before_photo(photo)
-        if getattr(self, 'progress', None) is None:
+        if self.progress is None:
             self.start_progress()
         with self.progress_lock:
             self.chapter_done[photo.id] = 0
@@ -1002,9 +1196,9 @@ class ProgressDownloader(JmDownloader):
         self.stop_progress()
 
     def stop_progress(self):
-        progress = getattr(self, 'progress', None)
-        if progress is None:
+        if self.progress is None:
             return
+        progress = self.progress
         try:
             ProgressDownloader.unregister_progress(progress)
         finally:
@@ -1019,6 +1213,10 @@ class ProgressDownloader(JmDownloader):
 
 # noinspection attribute-outside-init
 class AsyncProgressDownloader(JmAsyncDownloader):
+
+    def __init__(self, option, *args, **kwargs):
+        super().__init__(option, *args, **kwargs)
+        self.progress = None
 
     def start_progress(self, album_total=None, album_id=None):
         from threading import Lock
@@ -1047,7 +1245,7 @@ class AsyncProgressDownloader(JmAsyncDownloader):
 
     async def before_photo(self, photo):
         await super().before_photo(photo)
-        if getattr(self, 'progress', None) is None:
+        if self.progress is None:
             self.start_progress()
         with self.progress_lock:
             self.chapter_done[photo.id] = 0
@@ -1100,9 +1298,9 @@ class AsyncProgressDownloader(JmAsyncDownloader):
         self.stop_progress()
 
     def stop_progress(self):
-        progress = getattr(self, 'progress', None)
-        if progress is None:
+        if self.progress is None:
             return
+        progress = self.progress
         try:
             ProgressDownloader.unregister_progress(progress)
         finally:
@@ -1185,16 +1383,19 @@ class DownloadProgressPlugin(JmOptionPlugin):
                         elif not chapter['retried'] and random.random() < 0.08:
                             chapter['retried'] = True
                             chapter['next_tick'] = tick + random.randint(3, 6)
-                            log('image.retry', f'{chapter_name} 图片 {int(task.completed) + 1:05}.jpg 请求超时，准备重试', worker)
+                            log('image.retry',
+                                f'{chapter_name} 图片 {int(task.completed) + 1:05}.jpg 请求超时，准备重试', worker)
                             continue
                         advance = min(random.randint(1, 3), int(task.total - task.completed))
                         for page in range(int(task.completed) + 1, int(task.completed) + advance + 1):
                             progress.advance(task.id)
-                            log('image.after', f'图片下载完成: {chapter_name}/{page:05}.jpg [{page}/{int(task.total)}]', worker)
+                            log('image.after', f'图片下载完成: {chapter_name}/{page:05}.jpg [{page}/{int(task.total)}]',
+                                worker)
                         chapter['next_tick'] = tick + chapter['interval'] + random.randint(0, 1)
                         if task.finished:
                             progress.update(task.id, description=f'✓ {task.description}')
-                            log('photo.after', f'章节下载完成: [{chapter_name}], 图片 {int(task.total)}/{int(task.total)}',
+                            log('photo.after',
+                                f'章节下载完成: [{chapter_name}], 图片 {int(task.total)}/{int(task.total)}',
                                 worker)
                     if album_task is not None:
                         was_finished = tasks[album_task].finished
@@ -1226,17 +1427,33 @@ class DownloadProgressPlugin(JmOptionPlugin):
         )
 
     @classmethod
+    def required_dependencies_for(cls, kwargs: dict) -> tuple:
+        if JTC.get_context_value('cli_json_mode'):
+            return ()
+        return cls.plugin_dependencies
+
+    @classmethod
     def build(cls, option):
         plugin = cls(option)
+        if JTC.get_context_value('cli_json_mode'):
+            return plugin
         try:
             import rich
         except ImportError:
             plugin.warning_lib_not_install('rich')
         return plugin
 
-    def redirect_log_to_file(self, log_file=None):
-        import logging
+    @staticmethod
+    def resolve_log_path(log_file, log_dir=None):
         from pathlib import Path
+
+        target_file = Path(log_file).expanduser()
+        if log_dir not in (None, '') and not target_file.is_absolute():
+            return (Path(log_dir).expanduser() / target_file).resolve()
+        return target_file.resolve()
+
+    def redirect_log_to_file(self, log_file=None, log_dir=None, enable_log_file=True):
+        import logging
         from .jm_config import jm_logger
 
         class ProgressLogHandler(logging.Handler):
@@ -1246,78 +1463,175 @@ class DownloadProgressPlugin(JmOptionPlugin):
                 except Exception:
                     self.handleError(record)
 
-        log_path = Path(log_file or self.log_file).resolve()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
         formatter = logging.Formatter(
             '%(asctime)s [%(threadName)s] [%(topic)s] '
             '%(message)s'
         )
-        file_handler = logging.FileHandler(log_path, encoding='utf-8')
-        file_handler.setFormatter(formatter)
+        log_path = None
+        log_error = None
+        file_handler = None
+
+        if enable_log_file:
+            target_path = self.resolve_log_path(log_file or self.log_file, log_dir=log_dir)
+            try:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                file_handler = logging.FileHandler(target_path, encoding='utf-8')
+                file_handler.setFormatter(formatter)
+                file_handler.jm_progress_owned = True
+                log_path = target_path
+            except OSError as exc:
+                log_error = f'{target_path} ({exc.strerror or exc})'
 
         for old_handler in jm_logger.handlers[:]:
             jm_logger.removeHandler(old_handler)
+            # 只关闭本插件创建的日志文件，用户自行挂载的 handler 可能仍在别处使用
+            if getattr(old_handler, 'jm_progress_owned', False):
+                old_handler.close()
 
         ProgressDownloader.reset_progress_logs()
-        jm_logger.addHandler(file_handler)
+        if file_handler is not None:
+            jm_logger.addHandler(file_handler)
         if ProgressDownloader.get_progress_console().is_interactive:
             progress_handler = ProgressLogHandler()
             progress_handler.setFormatter(formatter)
             jm_logger.addHandler(progress_handler)
+        elif file_handler is None:
+            # 非交互终端且没有日志文件时，日志恢复为默认的终端输出，避免静默丢失
+            from .jm_config import setup_default_jm_logger
+            setup_default_jm_logger()
         jm_logger.setLevel(logging.INFO)
         jm_logger.propagate = False
+        self.log_error = log_error
         return log_path
 
     @staticmethod
-    def print_non_interactive_notice(console, log_path):
+    def format_log_detail(log_path, enable_log_file=True, log_error=None):
+        if not enable_log_file:
+            return '已关闭'
+        if log_error is not None:
+            return f'未写入（{log_error}）'
+        return str(log_path)
+
+    @staticmethod
+    def print_non_interactive_notice(console, log_path, log_detail=None, extra_lines=None):
+        from rich.markup import escape
         from rich.panel import Panel
 
+        detail_text = log_detail if log_detail is not None else (
+            str(log_path) if log_path is not None else '已关闭'
+        )
+        extra_block = ''
+        if extra_lines:
+            extra_block = '\n\n' + '\n\n'.join(
+                f'[yellow]{escape(label)}[/yellow]\n{escape(text)}'
+                for label, text in extra_lines
+            )
         console.print(Panel.fit(
             '[bold green]✓ 下载进度插件已启用[/bold green]'
             f'{DownloadProgressPlugin.cli_no_progress_notice()}\n\n'
             '[cyan]显示模式[/cyan]：完成后汇总\n'
-            '[cyan]动态进度[/cyan]：请在 Terminal / PowerShell 中运行\n\n'
+            '[cyan]动态进度[/cyan]：请在 Terminal / PowerShell 中运行'
+            f'{extra_block}\n\n'
             '[yellow]详细日志[/yellow]\n'
-            f'{log_path}',
+            f'{escape(detail_text)}',
             title='[bold magenta]JMComic Progress[/bold magenta]',
             border_style='bright_blue',
         ))
 
+    def print_notice(self, console, log_detail, extra_lines=None):
+        """
+        打印顶部固定的 JMComic Progress 提示面板。
+        extra_lines 支持传入 (标签, 内容) 列表，用于统一展示 CLI 目录回退等会话级固定信息。
+        """
+        from rich.console import Group
+        from rich.panel import Panel
+        from rich.text import Text
+
+        if console.is_interactive:
+            lines = [
+                Text.from_markup(
+                    f'[bold green]✓ 彩色下载进度插件已启用[/bold green]{self.cli_no_progress_notice()}'
+                ),
+                Text.from_markup('[cyan]Sync[/cyan]：ProgressDownloader'),
+                Text.from_markup('[cyan]Async[/cyan]：AsyncProgressDownloader'),
+            ]
+            for label, text in (extra_lines or ()):
+                lines.append(Text.assemble((label, 'yellow'), '：', text))
+            lines.append(Text.assemble(('详细日志', 'yellow'), '：', log_detail))
+            lines.append(Text('终端只显示进度，普通日志不会刷屏', style='dim'))
+            console.print(Panel.fit(
+                Group(*lines),
+                title='[bold magenta]JMComic Progress[/bold magenta]',
+                border_style='bright_blue',
+            ))
+        else:
+            self.print_non_interactive_notice(
+                console,
+                self.log_path,
+                log_detail=log_detail,
+                extra_lines=extra_lines,
+            )
+
     def invoke(self,
                log_file='jmcomic-download.log',
                terminal_log_lines=6,
+               log_dir=None,
+               enable_log_file=True,
                ):
-        from rich.panel import Panel
-
+        if JTC.get_context_value('cli_json_mode'):
+            return
         self.require_param(
             isinstance(terminal_log_lines, int)
             and not isinstance(terminal_log_lines, bool)
             and terminal_log_lines > 0,
             'terminal_log_lines 必须是大于 0 的整数',
         )
+        self.require_param(
+            isinstance(enable_log_file, bool),
+            'enable_log_file 必须是布尔值',
+        )
+        self.require_param(
+            log_dir is None or isinstance(log_dir, (str, os.PathLike)),
+            'log_dir 必须是字符串路径或不配置',
+        )
         ProgressDownloader.configure_progress_log_lines(terminal_log_lines)
-        self.log_path = self.redirect_log_to_file(log_file)
+        self.log_path = self.redirect_log_to_file(
+            log_file,
+            log_dir=log_dir,
+            enable_log_file=enable_log_file,
+        )
         ProgressDownloader.use()
         AsyncProgressDownloader.use()
         self.log('已将默认 Downloader 替换为 ProgressDownloader')
         self.log('已将默认 Async Downloader 替换为 AsyncProgressDownloader')
-        self.log(f'普通日志只写入文件: {self.log_path}')
+        log_detail = self.format_log_detail(
+            self.log_path,
+            enable_log_file=enable_log_file,
+            log_error=self.log_error,
+        )
+        if self.log_path is not None:
+            self.log(f'普通日志只写入文件: {self.log_path}')
+        elif self.log_error is not None:
+            self.log(f'日志文件创建失败，已跳过写入: {self.log_error}')
+        else:
+            self.log('已关闭日志文件写入')
         console = ProgressDownloader.get_progress_console()
         if console.is_interactive:
             self.log('当前为交互终端，显示本子、章节两级彩色动态进度')
-            console.print(Panel.fit(
-                '[bold green]✓ 彩色下载进度插件已启用[/bold green]'
-                f'{self.cli_no_progress_notice()}\n'
-                '[cyan]Sync[/cyan]：ProgressDownloader\n'
-                '[cyan]Async[/cyan]：AsyncProgressDownloader\n'
-                f'[yellow]详细日志[/yellow]：{self.log_path}\n'
-                '[dim]终端只显示进度，普通日志不会刷屏[/dim]',
-                title='[bold magenta]JMComic Progress[/bold magenta]',
-                border_style='bright_blue',
-            ))
         else:
             self.log('当前不是交互终端，关闭动态进度，只在下载结束后输出汇总')
-            self.print_non_interactive_notice(console, self.log_path)
+
+        # 若当前处于 CLI 延迟打印上下文（progress_banner_state），先暂存面板打印回调，
+        # 待 CLI 完成目录回退等检查后把补充信息一并画入同一个顶部面板；否则立即打印。
+        banner_state = JTC.get_context_value('progress_banner_state')
+        if banner_state is not None:
+            banner_state['printer'] = lambda extra_lines=None: self.print_notice(
+                console,
+                log_detail,
+                extra_lines=extra_lines,
+            )
+        else:
+            self.print_notice(console, log_detail)
 
 
 class AutoSetBrowserCookiesPlugin(JmOptionPlugin):
@@ -1358,7 +1672,16 @@ class AutoSetBrowserCookiesPlugin(JmOptionPlugin):
         :param domain: 18comic.vip/...
         :return: cookies
         """
-        cookies, e = get_browser_cookies(browser, domain, safe=True)
+        if not browser:
+            raise ValueError('browser参数不能为空')
+
+        try:
+            import browser_cookie3
+            cookie_jar = getattr(browser_cookie3, browser)(domain_name=domain)
+            cookies = {c.name: c.value for c in cookie_jar}
+            e = None
+        except BaseException as err:
+            cookies, e = None, err
 
         if cookies is None:
             if isinstance(e, ImportError):
@@ -1398,11 +1721,15 @@ class FavoriteFolderExportPlugin(JmOptionPlugin):
         self.failed_folders = []
 
         mkdir_if_not_exists(self.save_dir)
-        mkdir_if_not_exists(of_dir_path(self.zip_filepath))
+        mkdir_if_not_exists(os.path.dirname(self.zip_filepath))
 
         self.main()
 
     def main(self):
+        # 收藏夹需要登录：auth 配置了账号密码时先确保已登录（已登录则跳过），规则与下载接口一致
+        if self.option.auth.get('username') and self.option.auth.get('password'):
+            self.option.login_with_option_auth()
+
         cl = self.option.build_jm_client()
         # noinspection PyAttributeOutsideInit
         self.cl = cl
@@ -1534,7 +1861,7 @@ class FavoriteFolderExportPlugin(JmOptionPlugin):
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
             # 获取文件夹中的文件列表并将其添加到 ZIP 文件中
             for file in files:
-                zipf.write(file, arcname=of_file_name(file))
+                zipf.write(file, arcname=get_file_name(file))
 
     def zip_with_password(self, files, zip_path):
         """
@@ -1555,7 +1882,7 @@ class FavoriteFolderExportPlugin(JmOptionPlugin):
 
         # 在 save_dir 中逐个列举本次成功导出的文件。
         file_args = ' '.join(
-            shlex.quote(of_file_name(f)) for f in files
+            shlex.quote(get_file_name(f)) for f in files
         )
 
         cmd_list = f'''
@@ -1576,23 +1903,34 @@ class Img2pdfPlugin(JmOptionPlugin):
 
     @classmethod
     def required_dependencies_for(cls, kwargs: dict) -> tuple:
-        if kwargs.get('encrypt'):
-            return cls.plugin_dependencies + ('pikepdf',)
-        return cls.plugin_dependencies
+        encrypt = cls.check_encrypt_param(kwargs.get('encrypt'))
+        if encrypt is None:
+            return cls.plugin_dependencies
+        return cls.plugin_dependencies + cls.encrypt_dependencies(encrypt)
+
+    write_metadata: bool = True
+
+    @classmethod
+    def encrypt_dependencies(cls, encrypt: dict) -> tuple:
+        return ('pikepdf',)
 
     def invoke(self,
                photo: JmPhotoDetail = None,
                album: JmAlbumDetail = None,
                downloader=None,
                pdf_dir=None,
-               filename_rule='Pid',
+               filename_rule=None,
                dir_rule=None,
                delete_original_file=False,
                encrypt=None,
+               write_metadata: bool = True,
                **kwargs,
                ):
         if photo is None and album is None:
             jm_log('wrong_usage', 'img2pdf必须运行在after_photo或after_album时')
+
+        if filename_rule is None:
+            filename_rule = self.default_export_filename_rule(album is not None)
 
         try:
             import img2pdf
@@ -1600,13 +1938,18 @@ class Img2pdfPlugin(JmOptionPlugin):
             self.warning_lib_not_install('img2pdf')
             return
 
+        self.downloader = downloader
         self.delete_original_file = delete_original_file
+        self.write_metadata = write_metadata
 
         # 处理生成的pdf文件的路径
         pdf_filepath = self.decide_filepath(album, photo, filename_rule, 'pdf', pdf_dir, dir_rule)
 
-        # 调用 img2pdf 把 photo_dir 下的所有图片转为pdf
-        result = self.write_img_2_pdf(pdf_filepath, album, photo, encrypt)
+        # 配置了加密时，在生成 pdf 之前确认加密依赖与密码，避免写出 pdf 后才失败而留下未加密文件
+        password, _ = self.decide_password(encrypt, pdf_filepath)
+
+        # 调用 img2pdf 把目标图片转为 pdf
+        result = self.write_img_2_pdf(pdf_filepath, album, photo, password)
         if not result:
             return
         img_path_ls, img_dir_ls = result
@@ -1620,46 +1963,77 @@ class Img2pdfPlugin(JmOptionPlugin):
         self.log(f'{detail.alias_cn()}合并PDF成功！'
                  f'[{detail}] → [{pdf_filepath}]', 'finish')
 
-        # 执行删除
-        img_path_ls += img_dir_ls
-        self.execute_deletion(img_path_ls)
+        # 执行删除（含本次下载生成的元数据文件，避免残留空壳目录）
+        meta_paths = self.get_recorded_metadata_paths(album=album, photo=photo)
+        all_dirs = list(dict.fromkeys(
+            list(img_dir_ls) + [os.path.dirname(mp) for mp in meta_paths]
+        ))
+        delete_targets = (
+            list(img_path_ls)
+            + meta_paths
+            + sorted(all_dirs, key=lambda d: len(os.path.abspath(d)), reverse=True)
+        )
+        self.execute_deletion(delete_targets)
 
-    def write_img_2_pdf(self, pdf_filepath, album: JmAlbumDetail, photo: JmPhotoDetail, encrypt):
+    @staticmethod
+    def _build_pdf_metadata_kwargs(album: JmAlbumDetail | None, photo: JmPhotoDetail | None) -> dict:
+        album_obj = album if album is not None else (photo.from_album if photo is not None else None)
+        detail = album_obj or photo
+        if detail is None:
+            return {}
+        meta_kwargs = {}
+        title = str(detail.name or '').strip()
+        if title:
+            meta_kwargs['title'] = title
+        authors = album_obj.authors if album_obj is not None else None
+        if authors:
+            meta_kwargs['author'] = ', '.join(str(a).strip() for a in authors if str(a).strip())
+        elif photo is not None and photo.author:
+            meta_kwargs['author'] = str(photo.author).strip()
+        desc = str(album_obj.description or '').strip() if album_obj is not None else ''
+        if desc:
+            meta_kwargs['subject'] = desc
+        keywords = [str(t).strip() for t in (detail.tags or []) if str(t).strip()]
+        if keywords:
+            meta_kwargs['keywords'] = keywords
+        return meta_kwargs
+
+    def write_img_2_pdf(self, pdf_filepath, album: JmAlbumDetail, photo: JmPhotoDetail, password):
         import img2pdf
 
-        if album is None:
-            img_dir_ls = [self.option.decide_image_save_dir(photo)]
-        else:
-            img_dir_ls = [self.option.decide_image_save_dir(photo) for photo in album]
-
-        img_path_ls = []
-
-        for img_dir in img_dir_ls:
-            imgs = files_of_dir(img_dir)
-            if not imgs:
-                continue
-            img_path_ls += imgs
-
+        img_path_ls, img_dir_ls, raw_dirs = self.collect_export_images(album, photo)
         if len(img_path_ls) == 0:
-            self.log(f'所有文件夹都不存在图片，无法生成pdf：{img_dir_ls}', 'error')
+            self.log(f'所有文件夹都不存在图片，无法生成pdf：{raw_dirs}', 'error')
             return
+
+        pdf_meta_kwargs = self._build_pdf_metadata_kwargs(album, photo) if self.write_metadata else {}
+
+        try:
+            pdf_bytes = img2pdf.convert(img_path_ls, **pdf_meta_kwargs)
+            valid_img_paths = img_path_ls
+        except Exception:
+            valid_img_paths = []
+            for p in img_path_ls:
+                try:
+                    img2pdf.convert([p])
+                    valid_img_paths.append(p)
+                except Exception as item_err:
+                    self.log(f'Failed to convert image {p}: {item_err}', 'error')
+            if not valid_img_paths:
+                return
+            pdf_bytes = img2pdf.convert(valid_img_paths, **pdf_meta_kwargs)
 
         with open(pdf_filepath, 'wb') as f:
-            f.write(img2pdf.convert(img_path_ls))
+            f.write(pdf_bytes)
 
-        if encrypt:
-            self.encrypt_pdf(pdf_filepath, encrypt)
+        if password is not None:
+            self.encrypt_pdf(pdf_filepath, password)
 
-        return img_path_ls, img_dir_ls
+        return valid_img_paths, img_dir_ls
 
-    def encrypt_pdf(self, pdf_filepath: str, encrypt: dict):
-        try:
-            import pikepdf
-        except ImportError:
-            self.warning_lib_not_install('pikepdf')
-            return
+    def encrypt_pdf(self, pdf_filepath: str, password: str):
+        import pikepdf
 
-        password = str(encrypt.get('password', ''))
         with pikepdf.open(pdf_filepath, allow_overwriting_input=True) as pdf:
             pdf.save(pdf_filepath, encryption=pikepdf.Encryption(user=password, owner=password))
 
@@ -1672,7 +2046,7 @@ class LongImgPlugin(JmOptionPlugin):
                album: JmAlbumDetail = None,
                downloader=None,
                img_dir=None,
-               filename_rule='Pid',
+               filename_rule=None,
                delete_original_file=False,
                dir_rule=None,
                **kwargs,
@@ -1680,18 +2054,22 @@ class LongImgPlugin(JmOptionPlugin):
         if photo is None and album is None:
             jm_log('wrong_usage', 'long_img必须运行在after_photo或after_album时')
 
+        if filename_rule is None:
+            filename_rule = self.default_export_filename_rule(album is not None)
+
         try:
             from PIL import Image
         except ImportError:
             self.warning_lib_not_install('PIL')
             return
 
+        self.downloader = downloader
         self.delete_original_file = delete_original_file
 
         # 处理生成的长图文件的路径
         long_img_path = self.decide_filepath(album, photo, filename_rule, 'png', img_dir, dir_rule)
 
-        # 调用 PIL 把 photo_dir 下的所有图片合并为长图
+        # 调用 PIL 把目标图片合并为长图
         img_path_ls = self.write_img_2_long_img(long_img_path, album, photo)
         if not img_path_ls:
             return
@@ -1704,60 +2082,73 @@ class LongImgPlugin(JmOptionPlugin):
         self.log(f'{detail.alias_cn()}合并长图成功！'
                  f'[{detail}] → [{long_img_path}]', 'finish')
 
-        # 执行删除
+        # 执行删除（含本次下载生成的元数据文件，避免残留空壳目录）
+        meta_paths = self.get_recorded_metadata_paths(album=album, photo=photo)
+        if meta_paths:
+            file_targets = [p for p in img_path_ls if not os.path.isdir(p)]
+            dir_targets = [p for p in img_path_ls if os.path.isdir(p)]
+            all_dirs = list(dict.fromkeys(dir_targets + [os.path.dirname(mp) for mp in meta_paths]))
+            img_path_ls = (
+                file_targets
+                + meta_paths
+                + sorted(all_dirs, key=lambda d: len(os.path.abspath(d)), reverse=True)
+            )
         self.execute_deletion(img_path_ls)
 
     def write_img_2_long_img(self, long_img_path, album: JmAlbumDetail, photo: JmPhotoDetail) -> Optional[List[str]]:
-        import itertools
         from PIL import Image
 
-        if album is None:
-            img_dir_items = [self.option.decide_image_save_dir(photo)]
-        else:
-            img_dir_items = [self.option.decide_image_save_dir(photo) for photo in album]
-
-        img_paths = itertools.chain(*map(files_of_dir, img_dir_items))
-        img_paths = list(filter(lambda x: not x.startswith('.'), img_paths))  # 过滤系统文件
-
+        img_paths, img_dir_ls, raw_dirs = self.collect_export_images(album, photo)
         if not img_paths:
-            self.log(f'所有文件夹都不存在图片，无法生成long_img：{img_paths}', 'error')
+            self.log(f'所有文件夹都不存在图片，无法生成long_img：{raw_dirs}', 'error')
             return
 
-        images = self.open_images(img_paths)
+        images, valid_img_paths = self.open_images_with_paths(img_paths)
+        if not images:
+            return
 
+        resample_method = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
         try:
-            resample_method = Image.Resampling.LANCZOS
-        except AttributeError:
-            resample_method = Image.LANCZOS
+            min_img_width = min(img.width for img in images)
+            total_height = 0
+            for i, img in enumerate(images):
+                if img.width > min_img_width:
+                    resized = img.resize((min_img_width, int(img.height * min_img_width / img.width)),
+                                         resample=resample_method)
+                    img.close()
+                    images[i] = resized
+                total_height += images[i].height
 
-        min_img_width = min(img.width for img in images)
-        total_height = 0
-        for i, img in enumerate(images):
-            if img.width > min_img_width:
-                images[i] = img.resize((min_img_width, int(img.height * min_img_width / img.width)),
-                                       resample=resample_method)
-            total_height += images[i].height
+            long_img = Image.new('RGB', (min_img_width, total_height))
+            y_offset = 0
+            for img in images:
+                long_img.paste(img, (0, y_offset))
+                y_offset += img.height
 
-        long_img = Image.new('RGB', (min_img_width, total_height))
-        y_offset = 0
-        for img in images:
-            long_img.paste(img, (0, y_offset))
-            y_offset += img.height
+            long_img.save(long_img_path)
+        finally:
+            for img in images:
+                img.close()
 
-        long_img.save(long_img_path)
-        for img in images:
-            img.close()
+        sorted_dirs = sorted(img_dir_ls, key=lambda d: len(os.path.abspath(d)), reverse=True)
+        return valid_img_paths + sorted_dirs
 
-        return img_paths
+    def open_images_with_paths(self, img_paths: List[str]) -> Tuple[List[Any], List[str]]:
+        from PIL import Image
 
-    def open_images(self, img_paths: List[str]):
         images = []
+        valid_paths = []
         for img_path in img_paths:
             try:
                 img = Image.open(img_path)
                 images.append(img)
-            except IOError as e:
+                valid_paths.append(img_path)
+            except Exception as e:
                 self.log(f"Failed to open image {img_path}: {e}", 'error')
+        return images, valid_paths
+
+    def open_images(self, img_paths: List[str]):
+        images, _ = self.open_images_with_paths(img_paths)
         return images
 
 
@@ -1863,7 +2254,7 @@ class JmServerPlugin(JmOptionPlugin):
             else:
                 # 非debug模式，开新线程启动
                 threading.Thread(target=blocking_run_server, daemon=True).start()
-                atexit_register(self.wait_server_stop)
+                atexit.register(self.wait_server_stop)
                 self.running = True
 
     def warning_wrong_usage_of_debug(self):
@@ -2048,7 +2439,7 @@ class DeleteDuplicatedFilesPlugin(JmOptionPlugin):
                limit,
                album=None,
                downloader=None,
-               delete_original_file=True,
+               delete_original_file=False,
                **kwargs,
                ) -> None:
         if album is None:
@@ -2079,141 +2470,66 @@ class ReplacePathStringPlugin(JmOptionPlugin):
                ):
         if not replace:
             return
-
-        old_decide_dir = self.option.decide_image_save_dir
-
-        def new_decide_dir(photo, ensure_exists=True) -> str:
-            original_path: str = old_decide_dir(photo, False)
-            for k, v in replace.items():
-                original_path = original_path.replace(k, v)
-
-            if ensure_exists:
-                JmcomicText.try_mkdir(original_path)
-
-            return original_path
-
-        self.option.decide_image_save_dir = new_decide_dir
+        merged = dict(self.option.dir_rule.replace or {})
+        merged.update(replace)
+        self.option.dir_rule.replace = merged
 
 
 class AdvancedRetryPlugin(JmOptionPlugin):
     plugin_key = 'advanced_retry'
 
-    def __init__(self, option: JmOption):
-        super().__init__(option)
-        self.retry_config = None
-
-    def invoke(self,
-               retry_config,
-               **kwargs):
-        self.require_param(isinstance(retry_config, dict), '必须配置retry_config为dict')
-        self.retry_config = retry_config
-
-        new_jm_client: Callable = self.option.new_jm_client
-
-        def hook_new_jm_client(*args, **kwargs):
-            return new_jm_client(*args, **kwargs, domain_retry_strategy=self)
-
-        self.option.new_jm_client = hook_new_jm_client
-
-    def __call__(self, client: AbstractJmClient, *args, **kwargs):
-        if args:
-            return self.request_with_retry(client, *args, **kwargs)
-        # init
-        from threading import Lock
-        client.domain_req_failed_counter = {}
-        client.domain_counter_lock = Lock()
-
-    def request_with_retry(self,
-                           client: AbstractJmClient,
-                           request: Callable,
-                           url: str,
-                           is_image: bool,
-                           **kwargs,
-                           ):
-        """
-        实现如下域名重试机制：
-        - 对域名列表轮询请求，配置：retry_rounds
-        - 限制单个域名最大失败次数，配置：retry_domain_max_times
-        - 轮询域名列表前，根据历史失败次数对域名列表排序，失败多的后置
-        """
-
-        def do_request(domain):
-            url_to_use = url
-            if url_to_use.startswith('/'):
-                # path → url
-                url_to_use = client.of_api_url(url, domain)
-                client.update_request_with_specify_domain(kwargs, domain, is_image)
-                jm_log(client.log_topic(), client.decode(url_to_use))
-            elif is_image:
-                # 图片url
-                client.update_request_with_specify_domain(kwargs, None, is_image)
-
-            resp = request(url_to_use, **kwargs)
-            resp = client.raise_if_resp_should_retry(resp, is_image)
-            return resp
-
-        retry_domain_max_times: int = self.retry_config['retry_domain_max_times']
-        retry_rounds: int = self.retry_config['retry_rounds']
-        retry_errors = []
-        for rindex in range(retry_rounds):
-            domain_list = self.get_sorted_domain(client, retry_domain_max_times)
-            for i, domain in enumerate(domain_list):
-                if self.failed_count(client, domain) >= retry_domain_max_times:
-                    continue
-
-                try:
-                    return do_request(domain)
-                except Exception as e:
-                    jm_log('req.error', e)
-                    retry_errors.append({
-                        'domain': domain,
-                        'url': client.of_api_url(url, domain) if url.startswith('/') else url,
-                        'retry': rindex,
-                        'error': e,
-                    })
-                    self.update_failed_count(client, domain)
-
-        return client.fallback(request, url, 0, 0, is_image,
-                               retry_errors=retry_errors, **kwargs)
-
-    def get_sorted_domain(self, client: JmcomicClient, times):
-        domain_list = client.get_domain_list()
-        return sorted(
-            filter(lambda d: self.failed_count(client, d) < times, domain_list),
-            key=lambda d: self.failed_count(client, d)
+    def invoke(self, **kwargs):
+        self.log(
+            '客户端现已内置域名轮询与失败后置重试机制，不再需要配置 advanced_retry 插件，你可以直接删除该配置',
+            'deprecated',
         )
-
-    # noinspection PyUnresolvedReferences
-    def update_failed_count(self, client: AbstractJmClient, domain: str):
-        with client.domain_counter_lock:
-            client.domain_req_failed_counter[domain] = self.failed_count(client, domain) + 1
-
-    @staticmethod
-    def failed_count(client: JmcomicClient, domain: str) -> int:
-        # noinspection PyUnresolvedReferences
-        return client.domain_req_failed_counter.get(domain, 0)
 
 
 class DownloadCoverPlugin(JmOptionPlugin):
     plugin_key = 'download_cover'
 
+    def _resolve_cover_save_path(self, album: JmAlbumDetail | None, photo: JmPhotoDetail | None, dir_rule: dict | None) -> str:
+        if dir_rule is not None:
+            return self.decide_filepath(album, photo, None, None, None, dir_rule)
+
+        if album is not None:
+            target_dir = self.option.dir_rule.decide_album_root_dir(album)
+        elif photo is not None:
+            target_dir = self.option.decide_image_save_dir(photo, ensure_exists=True)
+        else:
+            target_dir = self.option.dir_rule.base_dir
+
+        target_dir = JmcomicText.try_mkdir(target_dir)
+        return os.path.join(target_dir, 'cover.jpg')
+
     def invoke(self,
-               dir_rule: dict,
+               dir_rule: dict | None = None,
                size='',
-               photo: JmPhotoDetail = None,
-               album: JmAlbumDetail = None,
+               photo: JmPhotoDetail | None = None,
+               album: JmAlbumDetail | None = None,
                downloader=None,
                **kwargs) -> None:
         album_id = album.id if album else photo.album_id
-        save_path = self.decide_filepath(
-            album, photo,
-            None, None, None,
-            dir_rule
-        )
+        save_path = self._resolve_cover_save_path(album, photo, dir_rule)
         if self.option.download.cache and os.path.exists(save_path):
             self.log(f'album-{album_id}的封面已存在，跳过下载: [{save_path}]', 'skip')
             return
         downloader.client.download_album_cover(album_id, save_path, size)
+
+    async def async_invoke(self,
+                           dir_rule: dict | None = None,
+                           size='',
+                           photo: JmPhotoDetail | None = None,
+                           album: JmAlbumDetail | None = None,
+                           downloader=None,
+                           **kwargs) -> None:
+        album_id = album.id if album else photo.album_id
+        save_path = self._resolve_cover_save_path(album, photo, dir_rule)
+        if self.option.download.cache and os.path.exists(save_path):
+            self.log(f'album-{album_id}的封面已存在，跳过下载: [{save_path}]', 'skip')
+            return
+        decode_executor = downloader.get_decode_executor() if isinstance(downloader, JmAsyncDownloader) else None
+        await downloader.client.download_album_cover(album_id, save_path, size, decode_executor=decode_executor)
 
 
 class CalibreMetadataPlugin(JmOptionPlugin):
@@ -2223,8 +2539,7 @@ class CalibreMetadataPlugin(JmOptionPlugin):
     通常挂在 after_album 上，每个本子在其目录下生成一份 metadata.opf，
     Calibre 导入（从 OPF 读元数据）时可以自动带上书名、作者、标签、简介和封面。
 
-    OPF 的生成逻辑由 jmcomic-calibre 提供，
-    避免同一份 XML 拼接逻辑在两处各维护一份。
+    OPF 的生成优先委托已安装的 jmcomic-calibre，未安装时自动回落内置实现（开箱即用）。
 
     配置示例：
 
@@ -2234,7 +2549,7 @@ class CalibreMetadataPlugin(JmOptionPlugin):
         - plugin: calibre_metadata
           kwargs:
             dir_rule:
-              rule: "Bd/Aid/metadata.opf"
+              rule: "Bd / Aid / metadata.opf"
               base_dir: "./"
             include_cover: true
             fields: # 追加静态字段
@@ -2247,7 +2562,7 @@ class CalibreMetadataPlugin(JmOptionPlugin):
     - include_cover 依赖 downloader（after_album 阶段自动传入）
     """
     plugin_key = 'calibre_metadata'
-    plugin_dependencies = (('jmcomic_calibre', 'jmcomic-calibre'),)
+    plugin_dependencies = ()
 
     def invoke(self,
                dir_rule: dict,
@@ -2257,22 +2572,68 @@ class CalibreMetadataPlugin(JmOptionPlugin):
                include_cover=False,
                fields=None,
                **kwargs) -> None:
-        self.require_param(album, '本插件需在after_album阶段使用，需要album参数')
-
-        try:
-            import jmcomic_calibre
-        except ImportError:
-            self.warning_lib_not_install('jmcomic-calibre')
-            return
-
-        opf_path = self.decide_filepath(album, photo, None, None, None, dir_rule)
+        opf_path = self._prepare_opf_export(dir_rule, album, photo)
 
         # 处理封面下载
         if include_cover:
-            cover_path = os.path.join(os.path.dirname(opf_path), 'cover.jpg')
+            cover_path = self._decide_cover_path(opf_path)
             self.download_cover_if_needed(album.id, cover_path, downloader)
 
-        jmcomic_calibre.export_opf(
+        self._export_opf(album, opf_path, fields, include_cover)
+
+    async def async_invoke(self,
+                           dir_rule: dict,
+                           album: JmAlbumDetail = None,
+                           photo: JmPhotoDetail = None,
+                           downloader=None,
+                           include_cover=False,
+                           fields=None,
+                           **kwargs) -> None:
+        opf_path = self._prepare_opf_export(dir_rule, album, photo)
+
+        # 处理封面下载
+        if include_cover:
+            cover_path = self._decide_cover_path(opf_path)
+            await self.download_cover_if_needed_async(album.id, cover_path, downloader)
+
+        import asyncio
+        await asyncio.to_thread(
+            self._export_opf,
+            album,
+            opf_path,
+            fields,
+            include_cover,
+        )
+
+    def _prepare_opf_export(self, dir_rule: dict, album: JmAlbumDetail, photo: JmPhotoDetail) -> str:
+        self.require_param(album, '本插件需在after_album阶段使用，需要album参数')
+        return self.decide_filepath(album, photo, None, None, None, dir_rule)
+
+    @staticmethod
+    def _decide_cover_path(opf_path: str) -> str:
+        return os.path.join(os.path.dirname(opf_path), 'cover.jpg')
+
+    def _prepare_cover_download(self, album_id: str, cover_path: str, downloader) -> bool:
+        if self.option.download.cache and os.path.exists(cover_path):
+            self.log(f'album-{album_id}的封面已存在，跳过下载: [{cover_path}]', 'skip')
+            return False
+        self.require_param(downloader, 'include_cover=true时需要downloader参数（after_album阶段会自动传入）')
+        return True
+
+    def download_cover_if_needed(self, album_id: str, cover_path: str, downloader):
+        if not self._prepare_cover_download(album_id, cover_path, downloader):
+            return
+        downloader.client.download_album_cover(album_id, cover_path, '')
+
+    async def download_cover_if_needed_async(self, album_id: str, cover_path: str, downloader):
+        if not self._prepare_cover_download(album_id, cover_path, downloader):
+            return
+        decode_executor = downloader.get_decode_executor() if isinstance(downloader, JmAsyncDownloader) else None
+        await downloader.client.download_album_cover(album_id, cover_path, '', decode_executor=decode_executor)
+
+    def _export_opf(self, album: JmAlbumDetail, opf_path: str, fields, include_cover: bool):
+        from .jm_metadata import export_album_opf
+        export_album_opf(
             album=album,
             opf_path=opf_path,
             fields=fields,
@@ -2283,9 +2644,142 @@ class CalibreMetadataPlugin(JmOptionPlugin):
         )
         self.log(f'已生成Calibre元数据文件 → [{opf_path}]')
 
-    def download_cover_if_needed(self, album_id: str, cover_path: str, downloader):
-        if self.option.download.cache and os.path.exists(cover_path):
-            self.log(f'album-{album_id}的封面已存在，跳过下载: [{cover_path}]', 'skip')
+
+class MetadataPlugin(JmOptionPlugin):
+    """
+    功能：在章节（photo）图片目录下落盘标准化元数据文件，供 jm-view-server 及第三方阅读器读取。
+
+    面向用户的目标（targets）：
+    - jms（默认）：给 jm-view-server 及本地阅读使用（默认 meta_jm.yml，可通过 jms_format='json' 切换）
+    - comicinfo：ComicInfo.xml（Komga / Kavita / Mihon 等漫画阅读器通用）
+    - calibre：metadata.opf（优先使用 jmcomic-calibre，未安装时自动使用内置实现）
+
+    可通过以下三处统一启用：
+    1. option 快捷配置：download.metadata: true 或 ['jms', 'comicinfo', 'calibre']
+    2. plugins 插件配置：plugins.after_photo / plugins.after_album 挂载 plugin: metadata（支持 jms_format / calibre_* 进阶参数）
+    3. Feature 参数：download_album(id, extra=Feature.export_metadata)
+    """
+    plugin_key = 'metadata'
+    plugin_dependencies = ()
+
+    def _on_opf_ignored(self, key, allowed):
+        self.log(
+            f'metadata[calibre]: 忽略不支持的fields字段 [{key}]，'
+            f'仅支持Dublin Core元素: {", ".join(sorted(allowed))}', 'warning'
+        )
+
+    def invoke(self,
+               targets='jms',
+               jms_format='yaml',
+               calibre_include_cover=False,
+               calibre_fields=None,
+               album: JmAlbumDetail | None = None,
+               photo: JmPhotoDetail | None = None,
+               downloader=None,
+               **kwargs) -> None:
+        from .jm_metadata import normalize_metadata_targets, write_photo_metadata_entries
+
+        self.require_param(
+            album is not None or photo is not None,
+            'metadata插件需在after_photo或after_album阶段使用，至少需要photo或album参数',
+        )
+        target_list = normalize_metadata_targets(targets)
+        if not target_list:
             return
-        self.require_param(downloader, 'include_cover=true时需要downloader参数（after_album阶段会自动传入）')
-        downloader.client.download_album_cover(album_id, cover_path, '')
+
+        for target_photo in self._resolve_target_photos(album=album, photo=photo, downloader=downloader):
+            target_dir = self.option.decide_image_save_dir(target_photo, ensure_exists=True)
+            album_obj = album if album is not None else target_photo.from_album
+            written = write_photo_metadata_entries(
+                target_dir=target_dir,
+                photo=target_photo,
+                album=album_obj,
+                targets=target_list,
+                jms_format=jms_format,
+                calibre_include_cover=calibre_include_cover,
+                calibre_fields=calibre_fields,
+                downloader=downloader,
+                on_opf_ignored=self._on_opf_ignored,
+                on_warning=lambda msg: self.log(msg, 'warning'),
+            )
+            for fmt, path in written:
+                if downloader is not None:
+                    downloader.record_metadata_filepath(target_photo, path)
+                self.log(f'已生成元数据文件 [{fmt}] → [{path}]')
+
+    async def async_invoke(self,
+                           targets='jms',
+                           jms_format='yaml',
+                           calibre_include_cover=False,
+                           calibre_fields=None,
+                           album: JmAlbumDetail | None = None,
+                           photo: JmPhotoDetail | None = None,
+                           downloader=None,
+                           **kwargs) -> None:
+        import asyncio
+        from .jm_metadata import (
+            METADATA_TARGET_CALIBRE,
+            normalize_metadata_targets,
+            write_photo_metadata_entries,
+        )
+
+        self.require_param(
+            album is not None or photo is not None,
+            'metadata插件需在after_photo或after_album阶段使用，至少需要photo或album参数',
+        )
+        target_list = normalize_metadata_targets(targets)
+        if not target_list:
+            return
+
+        for target_photo in self._resolve_target_photos(album=album, photo=photo, downloader=downloader):
+            target_dir = self.option.decide_image_save_dir(target_photo, ensure_exists=True)
+            album_obj = album if album is not None else target_photo.from_album
+            if (
+                METADATA_TARGET_CALIBRE in target_list
+                and calibre_include_cover
+                and album_obj is not None
+                and downloader is not None
+                and downloader.client is not None
+            ):
+                cover_path = os.path.join(target_dir, 'cover.jpg')
+                if not os.path.exists(cover_path):
+                    decode_executor = downloader.get_decode_executor() if isinstance(downloader, JmAsyncDownloader) else None
+                    await downloader.client.download_album_cover(
+                        album_obj.id, cover_path, '', decode_executor=decode_executor
+                    )
+
+            written = await asyncio.to_thread(
+                write_photo_metadata_entries,
+                target_dir=target_dir,
+                photo=target_photo,
+                album=album_obj,
+                targets=target_list,
+                jms_format=jms_format,
+                calibre_include_cover=calibre_include_cover,
+                calibre_fields=calibre_fields,
+                downloader=downloader,
+                download_cover=False,
+                on_opf_ignored=self._on_opf_ignored,
+                on_warning=lambda msg: self.log(msg, 'warning'),
+            )
+            for fmt, path in written:
+                if downloader is not None:
+                    downloader.record_metadata_filepath(target_photo, path)
+                self.log(f'已生成元数据文件 [{fmt}] → [{path}]')
+
+    @staticmethod
+    def _resolve_target_photos(
+        album: JmAlbumDetail | None,
+        photo: JmPhotoDetail | None,
+        downloader=None,
+    ) -> list[JmPhotoDetail]:
+        if photo is not None:
+            return [photo]
+        if album is None:
+            return []
+        if downloader is not None and downloader.download_success_dict.get(album):
+            return sorted(
+                downloader.download_success_dict[album].keys(),
+                key=lambda item: item.index,
+            )
+        return list(album)

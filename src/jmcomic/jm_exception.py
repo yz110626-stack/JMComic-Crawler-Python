@@ -1,7 +1,7 @@
 # 该文件存放jmcomic的异常机制设计和实现
 from __future__ import annotations
 
-from typing import NoReturn
+from typing import Callable, NoReturn, Pattern, Type
 
 from .jm_entity import *
 
@@ -58,6 +58,10 @@ class MissingAlbumPhotoException(ResponseUnexpectedException):
     @property
     def error_jmid(self) -> str:
         return self.from_context(ExceptionTool.CONTEXT_KEY_MISSING_JM_ID)
+
+
+class AuthExpiredException(ResponseUnexpectedException):
+    description = '未登录或登录状态已失效异常'
 
 
 class RequestRetryAllFailException(JmcomicException):
